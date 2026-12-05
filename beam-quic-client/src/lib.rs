@@ -9,7 +9,11 @@ use std::{
 use base64::{Engine as _, engine::general_purpose};
 use beam_quic_protocol::{
     DEFAULT_ALPN, Provider as ProtocolProvider, QuicMethod, RoutingMode as ProtocolRoutingMode,
-    SubmitRequestHeader, SubmitResponseError, VERSION, decode_response, encode_request,
+    SubmitRequestHeader, SubmitResponse, SubmitResponseError, VERSION, decode_response,
+    encode_request,
+};
+pub use beam_quic_protocol::{
+    SimulationAccountsConfig, SimulationConfig, SimulationContext, SimulationResponse, error_codes,
 };
 use quinn::{ClientConfig, Connection, Endpoint, crypto::rustls::QuicClientConfig};
 use rcgen::{CertificateParams, DistinguishedName, DnType, DnValue, KeyPair};
@@ -20,7 +24,8 @@ use rustls::{
 };
 use tokio::{sync::Mutex, time::sleep};
 
-const MAX_RESPONSE_BYTES: usize = 16 * 1024;
+// Simulation results carry logs and requested accounts; Beam caps them at 2 MiB.
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const HANDSHAKE_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_CONFIRMATION_POLL_INTERVAL: Duration = Duration::from_millis(1);
@@ -84,6 +89,27 @@ pub struct SendTransactionResult {
     pub provider: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SimulateTransactionOptions {
+    pub config: SimulationConfig,
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SimulateAndSendTransactionOptions {
+    pub provider: Option<Provider>,
+    pub mode: RoutingMode,
+    pub config: SimulationConfig,
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimulateAndSendTransactionResult {
+    pub signature: String,
+    pub provider: String,
+    pub simulation: SimulationResponse,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum BeamQuicClientError {
     #[error("api key must not be empty")]
@@ -116,8 +142,16 @@ pub enum BeamQuicClientError {
     Read(#[source] quinn::ReadToEndError),
     #[error("invalid Beam QUIC frame: {0}")]
     Frame(#[from] beam_quic_protocol::FrameError),
+    /// `code` is a JSON-RPC code; see [`error_codes`] for the simulation ones.
+    /// `simulation` is set when Beam simulated the transaction before failing,
+    /// e.g. `simulateAndSendTransaction` with a failed simulation.
     #[error("Beam returned error {code}: {message}")]
-    Beam { code: i64, message: String },
+    Beam {
+        code: i64,
+        message: String,
+        data: Option<serde_json::Value>,
+        simulation: Option<Box<SimulationResponse>>,
+    },
     #[error("Beam returned malformed response: {0}")]
     BadResponse(String),
     #[error("invalid base64 transaction: {0}")]
@@ -190,10 +224,88 @@ impl BeamQuicClient {
                 provider: options.provider.map(Into::into),
                 mode: options.mode.into(),
                 signature: None,
+                simulation_config: None,
             },
             tx_bytes.as_ref(),
         )?;
-        self.send_frame_with_retry(frame).await
+        let response = self.send_frame_with_retry(frame).await?;
+        let (signature, provider) = submitted(&response)?;
+        Ok(SendTransactionResult {
+            signature,
+            provider,
+        })
+    }
+
+    /// Simulates the transaction on the block being built now. The result has
+    /// the shape of Solana's JSON-RPC `simulateTransaction`; a failed
+    /// transaction is a successful call with [`SimulationResponse::err`] set.
+    pub async fn simulate_transaction_bytes(
+        &self,
+        tx_bytes: impl AsRef<[u8]>,
+        options: SimulateTransactionOptions,
+    ) -> Result<SimulationResponse, BeamQuicClientError> {
+        let frame = encode_request(
+            &SubmitRequestHeader {
+                version: VERSION,
+                request_id: options.request_id,
+                method: QuicMethod::SimulateTransaction,
+                provider: None,
+                mode: ProtocolRoutingMode::default(),
+                signature: None,
+                simulation_config: Some(options.config),
+            },
+            tx_bytes.as_ref(),
+        )?;
+        let response = self.send_frame_with_retry(frame).await?;
+        simulation(response)
+    }
+
+    pub async fn simulate_transaction_base64(
+        &self,
+        encoded_transaction: &str,
+        options: SimulateTransactionOptions,
+    ) -> Result<SimulationResponse, BeamQuicClientError> {
+        self.simulate_transaction_bytes(decode_base64(encoded_transaction)?, options)
+            .await
+    }
+
+    /// Simulates like [`Self::simulate_transaction_bytes`] and sends the
+    /// transaction only when the simulation succeeds. A failed simulation is
+    /// [`BeamQuicClientError::Beam`] with [`error_codes::SIMULATION_FAILED`];
+    /// [`error_codes::SIMULATION_UNAVAILABLE`] means nothing was simulated or sent.
+    pub async fn simulate_and_send_transaction_bytes(
+        &self,
+        tx_bytes: impl AsRef<[u8]>,
+        options: SimulateAndSendTransactionOptions,
+    ) -> Result<SimulateAndSendTransactionResult, BeamQuicClientError> {
+        let frame = encode_request(
+            &SubmitRequestHeader {
+                version: VERSION,
+                request_id: options.request_id,
+                method: QuicMethod::SimulateAndSendTransaction,
+                provider: options.provider.map(Into::into),
+                mode: options.mode.into(),
+                signature: None,
+                simulation_config: Some(options.config),
+            },
+            tx_bytes.as_ref(),
+        )?;
+        let response = self.send_frame_with_retry(frame).await?;
+        let (signature, provider) = submitted(&response)?;
+        Ok(SimulateAndSendTransactionResult {
+            signature,
+            provider,
+            simulation: simulation(response)?,
+        })
+    }
+
+    pub async fn simulate_and_send_transaction_base64(
+        &self,
+        encoded_transaction: &str,
+        options: SimulateAndSendTransactionOptions,
+    ) -> Result<SimulateAndSendTransactionResult, BeamQuicClientError> {
+        self.simulate_and_send_transaction_bytes(decode_base64(encoded_transaction)?, options)
+            .await
     }
 
     pub async fn send_transaction_fast_bytes(
@@ -209,6 +321,7 @@ impl BeamQuicClient {
                 provider: Some(options.provider.into()),
                 mode: options.mode.into(),
                 signature: options.signature,
+                simulation_config: None,
             },
             tx_bytes.as_ref(),
         )?;
@@ -220,10 +333,8 @@ impl BeamQuicClient {
         encoded_transaction: &str,
         options: SendTransactionFastOptions,
     ) -> Result<(), BeamQuicClientError> {
-        let tx_bytes = general_purpose::STANDARD
-            .decode(encoded_transaction)
-            .map_err(BeamQuicClientError::InvalidBase64)?;
-        self.send_transaction_fast_bytes(tx_bytes, options).await
+        self.send_transaction_fast_bytes(decode_base64(encoded_transaction)?, options)
+            .await
     }
 
     pub async fn send_transaction_base64(
@@ -231,10 +342,8 @@ impl BeamQuicClient {
         encoded_transaction: &str,
         options: SendTransactionOptions,
     ) -> Result<SendTransactionResult, BeamQuicClientError> {
-        let tx_bytes = general_purpose::STANDARD
-            .decode(encoded_transaction)
-            .map_err(BeamQuicClientError::InvalidBase64)?;
-        self.send_transaction_bytes(tx_bytes, options).await
+        self.send_transaction_bytes(decode_base64(encoded_transaction)?, options)
+            .await
     }
 
     #[cfg(any(feature = "solana-sdk", feature = "solana-transaction"))]
@@ -262,10 +371,31 @@ impl BeamQuicClient {
         self.send_transaction_fast_bytes(tx_bytes, options).await
     }
 
+    #[cfg(any(feature = "solana-sdk", feature = "solana-transaction"))]
+    pub async fn simulate_versioned_transaction(
+        &self,
+        tx: &solana_transaction::versioned::VersionedTransaction,
+        options: SimulateTransactionOptions,
+    ) -> Result<SimulationResponse, BeamQuicClientError> {
+        let tx_bytes = bincode::serialize(tx).map_err(BeamQuicClientError::SerializeTransaction)?;
+        self.simulate_transaction_bytes(tx_bytes, options).await
+    }
+
+    #[cfg(any(feature = "solana-sdk", feature = "solana-transaction"))]
+    pub async fn simulate_and_send_versioned_transaction(
+        &self,
+        tx: &solana_transaction::versioned::VersionedTransaction,
+        options: SimulateAndSendTransactionOptions,
+    ) -> Result<SimulateAndSendTransactionResult, BeamQuicClientError> {
+        let tx_bytes = bincode::serialize(tx).map_err(BeamQuicClientError::SerializeTransaction)?;
+        self.simulate_and_send_transaction_bytes(tx_bytes, options)
+            .await
+    }
+
     async fn send_frame_with_retry(
         &self,
         frame: Vec<u8>,
-    ) -> Result<SendTransactionResult, BeamQuicClientError> {
+    ) -> Result<SubmitResponse, BeamQuicClientError> {
         match self.send_frame(frame.clone()).await {
             Ok(result) => Ok(result),
             Err(err) if is_reconnectable(&err) => {
@@ -277,10 +407,7 @@ impl BeamQuicClient {
         }
     }
 
-    async fn send_frame(
-        &self,
-        frame: Vec<u8>,
-    ) -> Result<SendTransactionResult, BeamQuicClientError> {
+    async fn send_frame(&self, frame: Vec<u8>) -> Result<SubmitResponse, BeamQuicClientError> {
         let connection = self.ensure_connected().await?;
         let (mut send, mut recv) = connection
             .open_bi()
@@ -295,20 +422,23 @@ impl BeamQuicClient {
             .map_err(BeamQuicClientError::Read)?;
         let response = decode_response(&response_bytes)?;
         if !response.ok {
-            let SubmitResponseError { code, message } =
-                response.error.unwrap_or_else(|| SubmitResponseError {
-                    code: -32003,
-                    message: "missing error body".to_string(),
-                });
-            return Err(BeamQuicClientError::Beam { code, message });
+            let SubmitResponseError {
+                code,
+                message,
+                data,
+            } = response.error.unwrap_or_else(|| SubmitResponseError {
+                code: -32003,
+                message: "missing error body".to_string(),
+                data: None,
+            });
+            return Err(BeamQuicClientError::Beam {
+                code,
+                message,
+                data,
+                simulation: response.simulation.map(Box::new),
+            });
         }
-        let result = response.result.ok_or_else(|| {
-            BeamQuicClientError::BadResponse("missing success result".to_string())
-        })?;
-        Ok(SendTransactionResult {
-            signature: result.signature,
-            provider: result.provider,
-        })
+        Ok(response)
     }
 
     async fn send_frame_uni_with_retry(&self, frame: Vec<u8>) -> Result<(), BeamQuicClientError> {
@@ -433,6 +563,26 @@ impl From<RoutingMode> for ProtocolRoutingMode {
             RoutingMode::MevProtect => Self::MevProtect,
         }
     }
+}
+
+fn decode_base64(encoded_transaction: &str) -> Result<Vec<u8>, BeamQuicClientError> {
+    general_purpose::STANDARD
+        .decode(encoded_transaction)
+        .map_err(BeamQuicClientError::InvalidBase64)
+}
+
+fn submitted(response: &SubmitResponse) -> Result<(String, String), BeamQuicClientError> {
+    let result = response
+        .result
+        .as_ref()
+        .ok_or_else(|| BeamQuicClientError::BadResponse("missing success result".to_string()))?;
+    Ok((result.signature.clone(), result.provider.clone()))
+}
+
+fn simulation(response: SubmitResponse) -> Result<SimulationResponse, BeamQuicClientError> {
+    response
+        .simulation
+        .ok_or_else(|| BeamQuicClientError::BadResponse("missing simulation".to_string()))
 }
 
 fn is_reconnectable(err: &BeamQuicClientError) -> bool {
@@ -793,6 +943,7 @@ mod tests {
                         provider: "manka".into(),
                     }),
                     error: None,
+                    simulation: None,
                 };
                 send.write_all(&beam_quic_protocol::encode_response(&response).unwrap())
                     .await
@@ -803,6 +954,120 @@ mod tests {
         let result = result.unwrap();
         assert_eq!(result.provider, "manka");
         assert_eq!(result.signature, "sig");
+    }
+
+    #[tokio::test]
+    async fn simulation_methods_return_the_simulation_and_its_failure() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let server = Endpoint::server(
+            test_server_config(true),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        )
+        .unwrap();
+        let config = BeamQuicClientConfig {
+            endpoint: server.local_addr().unwrap(),
+            api_key: "beam-key".into(),
+            server_name: "localhost".into(),
+            danger_accept_invalid_server_cert: true,
+            ..Default::default()
+        };
+        let (client, peer) = tokio::join!(BeamQuicClient::connect_with_config(config), async {
+            server.accept().await.unwrap().await.unwrap()
+        });
+        let client = client.unwrap();
+        let simulation = |err: serde_json::Value| SimulationResponse {
+            context: SimulationContext {
+                slot: 42,
+                api_version: None,
+            },
+            value: serde_json::json!({"err": err, "unitsConsumed": 150}),
+        };
+        let failed = serde_json::json!({"InstructionError": [0, {"Custom": 1}]});
+        let server = async {
+            for _ in 0..2 {
+                let (mut send, mut recv) = peer.accept_bi().await.unwrap();
+                let bytes = recv.read_to_end(4096).await.unwrap();
+                let (header, tx) = beam_quic_protocol::decode_request(&bytes, 4096, 1232).unwrap();
+                assert_eq!(tx, b"tx");
+                assert_eq!(
+                    header.simulation_config,
+                    Some(SimulationConfig {
+                        inner_instructions: true,
+                        ..Default::default()
+                    })
+                );
+                let response = match header.method {
+                    QuicMethod::SimulateTransaction => SubmitResponse {
+                        version: VERSION,
+                        request_id: "-".into(),
+                        ok: true,
+                        result: None,
+                        error: None,
+                        simulation: Some(simulation(serde_json::Value::Null)),
+                    },
+                    QuicMethod::SimulateAndSendTransaction => {
+                        assert_eq!(header.provider, Some(ProtocolProvider::Manka));
+                        SubmitResponse {
+                            version: VERSION,
+                            request_id: "-".into(),
+                            ok: false,
+                            result: None,
+                            error: Some(SubmitResponseError {
+                                code: error_codes::SIMULATION_FAILED,
+                                message: "Transaction simulation failed".into(),
+                                data: Some(simulation(failed.clone()).value),
+                            }),
+                            simulation: Some(simulation(failed.clone())),
+                        }
+                    }
+                    method => panic!("unexpected {method:?}"),
+                };
+                send.write_all(&beam_quic_protocol::encode_response(&response).unwrap())
+                    .await
+                    .unwrap();
+                send.finish().unwrap();
+            }
+        };
+        let config = SimulationConfig {
+            inner_instructions: true,
+            ..Default::default()
+        };
+        let client_calls = async {
+            let simulated = client
+                .simulate_transaction_bytes(
+                    b"tx",
+                    SimulateTransactionOptions {
+                        config: config.clone(),
+                        request_id: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let rejected = client
+                .simulate_and_send_transaction_bytes(
+                    b"tx",
+                    SimulateAndSendTransactionOptions {
+                        provider: Some(Provider::Manka),
+                        config: config.clone(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_err();
+            (simulated, rejected)
+        };
+        let ((simulated, rejected), ()) = tokio::join!(client_calls, server);
+        assert_eq!(simulated.context.slot, 42);
+        assert_eq!(simulated.err(), None);
+        assert_eq!(simulated.units_consumed(), Some(150));
+        let BeamQuicClientError::Beam {
+            code, simulation, ..
+        } = rejected
+        else {
+            panic!("expected a Beam error, got {rejected:?}");
+        };
+        assert_eq!(code, error_codes::SIMULATION_FAILED);
+        assert_eq!(simulation.unwrap().err(), Some(&failed));
     }
 
     #[tokio::test]

@@ -1,7 +1,7 @@
 # beam-quic-protocol
 
 Shared Beam QUIC frame types and codecs. Install with
-`beam-quic-protocol = "0.2.0"`.
+`beam-quic-protocol = "0.3.0"`.
 
 Providers: `Bloxroute`, `Astralane`, `Nozomi`, and `Manka`. Manka uses
 `RoutingMode::Fastest`. Framing uses version 1 and ALPN is `beam-submit-v1`.

@@ -3,6 +3,19 @@ pub const DEFAULT_ALPN: &str = "beam-submit-v1";
 pub const DEFAULT_MAX_FRAME_HEADER_BYTES: usize = 4096;
 pub const DEFAULT_MAX_TRANSACTION_BYTES: usize = 1232;
 
+/// JSON-RPC error codes Beam returns for simulation.
+pub mod error_codes {
+    /// The simulation failed; `simulateAndSendTransaction` did not send the
+    /// transaction. As Solana's `sendTransaction` preflight, `data` holds the
+    /// simulation `value`.
+    pub const SIMULATION_FAILED: i64 = -32002;
+    /// No Agave was fresh enough to simulate on; nothing was sent. Retrying
+    /// later, or sending without simulation, is safe.
+    pub const SIMULATION_UNAVAILABLE: i64 = -32005;
+    /// `minContextSlot` is above the slot Beam simulated on.
+    pub const MIN_CONTEXT_SLOT_NOT_REACHED: i64 = -32016;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SubmitRequestHeader {
     pub version: u8,
@@ -15,6 +28,9 @@ pub struct SubmitRequestHeader {
     pub mode: RoutingMode,
     #[serde(default)]
     pub signature: Option<String>,
+    /// `simulateTransaction` and `simulateAndSendTransaction` options.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simulation_config: Option<SimulationConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -23,6 +39,93 @@ pub enum QuicMethod {
     SendTransaction,
     #[serde(rename = "sendTransactionFast")]
     SendTransactionFast,
+    /// Simulates on the block being built now and returns the result. Bidirectional stream.
+    #[serde(rename = "simulateTransaction")]
+    SimulateTransaction,
+    /// Simulates like `simulateTransaction` and sends only a successful
+    /// transaction. Bidirectional stream.
+    #[serde(rename = "simulateAndSendTransaction")]
+    SimulateAndSendTransaction,
+}
+
+impl QuicMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SendTransaction => "sendTransaction",
+            Self::SendTransactionFast => "sendTransactionFast",
+            Self::SimulateTransaction => "simulateTransaction",
+            Self::SimulateAndSendTransaction => "simulateAndSendTransaction",
+        }
+    }
+}
+
+/// The config object of Solana's JSON-RPC `simulateTransaction`, without
+/// `commitment` and `encoding`: Beam always simulates on the block being built
+/// and the transaction travels as raw bytes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimulationConfig {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sig_verify: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replace_recent_blockhash: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub inner_instructions: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounts: Option<SimulationAccountsConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_context_slot: Option<u64>,
+}
+
+/// Accounts to return after the simulation, as in `simulateTransaction`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimulationAccountsConfig {
+    pub addresses: Vec<String>,
+    /// `base64` (default), `base64+zstd` or `jsonParsed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+/// Solana's JSON-RPC `simulateTransaction` result, as Agave returns it.
+/// `value` deserializes into `solana_rpc_client_api::response::RpcSimulateTransactionResult`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SimulationResponse {
+    pub context: SimulationContext,
+    pub value: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimulationContext {
+    /// The slot of the block the transaction was simulated in.
+    pub slot: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<String>,
+}
+
+impl SimulationResponse {
+    /// The transaction error, in Solana's JSON form; `None` when it succeeded.
+    pub fn err(&self) -> Option<&serde_json::Value> {
+        self.value.get("err").filter(|err| !err.is_null())
+    }
+
+    pub fn units_consumed(&self) -> Option<u64> {
+        self.value.get("unitsConsumed")?.as_u64()
+    }
+
+    pub fn logs(&self) -> Option<Vec<&str>> {
+        self.value
+            .get("logs")?
+            .as_array()?
+            .iter()
+            .map(serde_json::Value::as_str)
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -62,6 +165,10 @@ pub struct SubmitResponse {
     pub result: Option<SubmitResponseResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<SubmitResponseError>,
+    /// The simulation of `simulateTransaction` and `simulateAndSendTransaction`,
+    /// also when the simulated transaction failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simulation: Option<SimulationResponse>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -74,6 +181,8 @@ pub struct SubmitResponseResult {
 pub struct SubmitResponseError {
     pub code: i64,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -169,6 +278,7 @@ mod tests {
             provider: Some(Provider::Bloxroute),
             mode: RoutingMode::Fastest,
             signature: Some("sig".to_string()),
+            simulation_config: None,
         };
         let frame = encode_request(&header, b"tx").unwrap();
         let (decoded, tx) = decode_request(&frame, 4096, 1232).unwrap();
@@ -192,6 +302,7 @@ mod tests {
                     provider: Some(provider),
                     mode: RoutingMode::Fastest,
                     signature: None,
+                    simulation_config: None,
                 };
                 let frame = encode_request(&header, b"transaction").unwrap();
                 let (decoded, tx) = decode_request(&frame, 4096, 1232).unwrap();
@@ -214,6 +325,7 @@ mod tests {
             provider: None,
             mode: RoutingMode::Fastest,
             signature: None,
+            simulation_config: None,
         };
         let frame = encode_request(&header, b"12345").unwrap();
         assert!(matches!(
@@ -237,8 +349,93 @@ mod tests {
                 provider: "bloxroute".to_string(),
             }),
             error: None,
+            simulation: None,
         };
         let encoded = encode_response(&response).unwrap();
         assert_eq!(decode_response(&encoded).unwrap(), response);
+    }
+
+    #[test]
+    fn simulation_header_uses_json_rpc_config_names() {
+        let header = SubmitRequestHeader {
+            version: VERSION,
+            request_id: None,
+            method: QuicMethod::SimulateAndSendTransaction,
+            provider: Some(Provider::Manka),
+            mode: RoutingMode::Fastest,
+            signature: None,
+            simulation_config: Some(SimulationConfig {
+                sig_verify: true,
+                inner_instructions: true,
+                accounts: Some(SimulationAccountsConfig {
+                    addresses: vec!["acc".to_string()],
+                    encoding: None,
+                }),
+                min_context_slot: Some(7),
+                ..SimulationConfig::default()
+            }),
+        };
+        let json = serde_json::to_value(&header).unwrap();
+        assert_eq!(json["method"], "simulateAndSendTransaction");
+        assert_eq!(
+            json["simulation_config"],
+            serde_json::json!({
+                "sigVerify": true,
+                "innerInstructions": true,
+                "accounts": {"addresses": ["acc"]},
+                "minContextSlot": 7
+            })
+        );
+        let frame = encode_request(&header, b"tx").unwrap();
+        assert_eq!(decode_request(&frame, 4096, 1232).unwrap().0, header);
+
+        // 0.2 headers carry no simulation config.
+        let old = br#"{"version":1,"method":"sendTransaction","mode":"fastest"}"#;
+        let decoded: SubmitRequestHeader = serde_json::from_slice(old).unwrap();
+        assert_eq!(decoded.simulation_config, None);
+    }
+
+    #[test]
+    fn simulation_response_round_trips_and_exposes_common_fields() {
+        let encoded = br#"{
+            "version": 1,
+            "request_id": "r",
+            "ok": false,
+            "error": {
+                "code": -32002,
+                "message": "Transaction simulation failed: Error processing Instruction 0: custom program error: 0x1",
+                "data": {"err": {"InstructionError": [0, {"Custom": 1}]}, "unitsConsumed": 150}
+            },
+            "simulation": {
+                "context": {"slot": 42, "apiVersion": "4.4.2"},
+                "value": {"err": {"InstructionError": [0, {"Custom": 1}]}, "logs": ["a", "b"], "unitsConsumed": 150}
+            }
+        }"#;
+        let response = decode_response(encoded).unwrap();
+        assert_eq!(
+            response.error.as_ref().unwrap().code,
+            error_codes::SIMULATION_FAILED
+        );
+        let simulation = response.simulation.as_ref().unwrap();
+        assert_eq!(simulation.context.slot, 42);
+        assert_eq!(
+            simulation.err(),
+            Some(&serde_json::json!({"InstructionError": [0, {"Custom": 1}]}))
+        );
+        assert_eq!(simulation.units_consumed(), Some(150));
+        assert_eq!(simulation.logs(), Some(vec!["a", "b"]));
+        assert_eq!(
+            decode_response(&encode_response(&response).unwrap()).unwrap(),
+            response
+        );
+
+        let ok = SimulationResponse {
+            context: SimulationContext {
+                slot: 1,
+                api_version: None,
+            },
+            value: serde_json::json!({"err": null}),
+        };
+        assert_eq!(ok.err(), None);
     }
 }
